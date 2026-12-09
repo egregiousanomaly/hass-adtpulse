@@ -20,7 +20,7 @@ from pyadtpulse.pyadtpulse_async import PyADTPulseAsync
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
 from .const import ADTPULSE_DOMAIN
-from .utils import discard_dead_pulse_tasks
+from .utils import discard_dead_pulse_tasks, is_definitive_auth_failure
 
 logger = logging.getLogger(__name__)
 
@@ -385,12 +385,18 @@ class ADTPulseDataUpdateCoordinator(DataUpdateCoordinator):
                     ADTPULSE_DOMAIN,
                     ex,
                 )
-                # ADT's login endpoint fails transiently; only ask for
-                # re-auth after repeated failures
-                if self._failure_count() < LOGIN_RETRIES_BEFORE_REAUTH:
-                    await self._reconnect_later(f"login failed ({ex})")
-                elif self.config_entry:
+                # 0.7.10: a transient login failure (protocol/unexpected page,
+                # not logged in, temporary lockout) never escalates to re-auth;
+                # keep reconnecting with back-off. Only a definitive credentials
+                # rejection, repeated, asks for re-auth.
+                if (
+                    is_definitive_auth_failure(ex)
+                    and self._failure_count() >= LOGIN_RETRIES_BEFORE_REAUTH
+                    and self.config_entry
+                ):
                     self.config_entry.async_start_reauth(self.hass)
+                else:
+                    await self._reconnect_later(f"login failed ({ex})")
                 return
             except PulseExceptionWithRetry as ex:
                 if ex.retry_time:

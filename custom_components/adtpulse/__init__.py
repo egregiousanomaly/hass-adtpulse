@@ -21,13 +21,6 @@ from homeassistant.const import (
     CONF_DEVICE_ID,
     CONF_SCAN_INTERVAL,
 )
-from pyadtpulse.exceptions import (
-    PulseAccountLockedError,
-    PulseAuthenticationError,
-    PulseConnectionError,
-    PulseGatewayOfflineError,
-    PulseServiceTemporarilyUnavailableError,
-)
 from homeassistant.exceptions import ConfigEntryNotReady, ConfigEntryAuthFailed
 from pyadtpulse.pyadtpulse_async import PyADTPulseAsync
 from homeassistant.config_entries import ConfigEntry
@@ -46,6 +39,7 @@ from .const import (
 from .utils import (
     get_gateway_unique_id,
     discard_dead_pulse_tasks,
+    is_definitive_auth_failure,
     install_pyadtpulse_workarounds,
 )
 from .coordinator import ADTPulseDataUpdateCoordinator
@@ -124,21 +118,20 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.data[ADTPULSE_DOMAIN][entry.entry_id] = service
     try:
         await service.async_login()
-    except PulseAuthenticationError as ex:
-        logger.error("Unable to connect to ADT Pulse: %s", ex)
-        raise ConfigEntryAuthFailed(
-            f"{ADTPULSE_DOMAIN} could not log in due to a protocol error"
-        ) from ex
-    except (
-        PulseAccountLockedError,
-        PulseServiceTemporarilyUnavailableError,
-        PulseGatewayOfflineError,
-        # network errors during login (issue #15): let HA retry setup
-        PulseConnectionError,
-    ) as ex:
-        logger.error("Unable to connect to ADT Pulse: %s", ex)
+    except Exception as ex:  # noqa: BLE001
+        # 0.7.10: only a definitive credentials rejection asks for re-auth (HA
+        # then stops retrying). Everything else - unexpected/protocol answers
+        # like signin.jsp?e=ns (2026-12-01..08), network errors, timeouts, 5xx,
+        # parse failures, portal version changes, temporary lockouts - is
+        # ConfigEntryNotReady, which HA retries with back-off forever.
+        if is_definitive_auth_failure(ex):
+            logger.error("ADT Pulse rejected the credentials: %s", ex)
+            raise ConfigEntryAuthFailed(
+                f"{ADTPULSE_DOMAIN} login rejected: {ex}"
+            ) from ex
+        logger.error("Unable to connect to ADT Pulse (will retry): %r", ex)
         raise ConfigEntryNotReady(
-            f"{ADTPULSE_DOMAIN} could not log in due to service unavailability"
+            f"{ADTPULSE_DOMAIN} could not log in (temporary): {ex}"
         ) from ex
 
     if service.sites is None:

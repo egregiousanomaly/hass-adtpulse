@@ -1,3 +1,12 @@
+## 0.7.10 (2026-12-08)
+
+Never turn a temporary login failure into a re-auth request (outage 2026-12-01..08: Pulse answered the login with `signin.jsp?e=ns`, pyadtpulse 1.2.14 raised a plain `PulseAuthenticationError` "unexpected response", setup raised `ConfigEntryAuthFailed`, HA stopped retrying for a week; a reload with the same password fixed it).
+
+- pyadtpulse's `PulseConnection.check_login_errors` is wrapped (idempotent): a login answer it can't classify now raises `PulseLoginProtocolError` (a `PulseAuthenticationError` subclass, so pyadtpulse's own handlers are unchanged). Plain `PulseAuthenticationError` is kept only when the page says "Sign In Unsuccessful".
+- `async_setup_entry`: `ConfigEntryAuthFailed` only for wrong username/password or MFA required. Everything else (protocol/unexpected page, not logged in, network, timeout, 5xx, parse failures, portal version changes, temporary lockout "Try again in N minutes") raises `ConfigEntryNotReady`, which HA retries with back-off forever. Old: `PulseAuthenticationError` (incl. unexpected page) -> AuthFailed; `PulseMFARequiredError` and unknown exceptions were not caught (setup error, no retry).
+- Coordinator: a login failure in the update loop asks for re-auth only if it is a definitive credentials rejection and it has failed 3 times; transient failures keep reconnecting with the existing back-off (60 s, 5, 15, 30 min, repeating). Old: any `PulseLoginException` 3 times -> re-auth. Self-heal (0.7.8) still never re-auths, at most every 5 min.
+- tests/test_login_classification.py.
+
 ## 0.7.9 (2026-11-24)
 
 - Arm/disarm refused with `PulseNotLoggedInError` (Pulse ended the session without the

@@ -7,6 +7,8 @@ from pyadtpulse.site import ADTPulseSite
 from pyadtpulse.gateway import ADTPulseGateway
 from pyadtpulse.const import STATE_OK, STATE_ONLINE
 from pyadtpulse.zones import ADTPulseZoneData
+from pyadtpulse.exceptions import PulseMFARequiredError, PulseAuthenticationError
+from pyadtpulse.pulse_connection import PulseConnection
 from homeassistant.core import HomeAssistant
 from homeassistant.util import slugify
 from homeassistant.helpers import entity_registry, device_registry
@@ -21,6 +23,73 @@ logger = logging.getLogger(__name__)
 GATEWAY_TIME_FIELDS = ("next_update", "last_update")
 
 
+# Text of the Pulse sign-in page when it rejects the username/password. Only
+# this (and MFA) is a definitive credentials problem; see classify_login_errors.
+BAD_CREDENTIALS_TEXT = "Sign In Unsuccessful"
+
+
+class PulseLoginProtocolError(PulseAuthenticationError):
+    """Pulse answered the login with a page that is not a password rejection.
+
+    pyadtpulse 1.2.14 raises a plain PulseAuthenticationError both for "Sign In
+    Unsuccessful" and for any login answer it can't classify (it logs "Login
+    received unexpected response from login query"). The second case is
+    transient: 2026-12-01..08 the portal answered signin.jsp?e=ns for a while,
+    HA treated it as bad credentials and stopped retrying for a week, and a
+    plain reload with the same password fixed it. This subclass marks it, so
+    pyadtpulse's own handlers still catch it as before.
+    """
+
+    def __init__(self, url: str | None = None) -> None:  # noqa: D107
+        Exception.__init__(
+            self, f"Pulse login returned an unexpected page ({url or 'no URL'})"
+        )
+
+
+def is_definitive_auth_failure(ex: BaseException) -> bool:
+    """True only when Pulse rejected the credentials themselves.
+
+    Wrong username/password ("Sign In Unsuccessful") or MFA required. Anything
+    else (protocol/unexpected page, network, timeout, 5xx, parse failure,
+    portal version change, temporary lockout with a retry time) is transient.
+    """
+    if isinstance(ex, PulseMFARequiredError):
+        return True
+    return isinstance(ex, PulseAuthenticationError) and not isinstance(
+        ex, PulseLoginProtocolError
+    )
+
+
+def install_login_classification() -> None:
+    """Make pyadtpulse's login check raise PulseLoginProtocolError for
+    unclassifiable answers, keeping plain PulseAuthenticationError only for a
+    page that says "Sign In Unsuccessful". Idempotent."""
+    original = PulseConnection.check_login_errors
+    if getattr(original, "_adtpulse_login_classifier", False):
+        return
+
+    def check_login_errors(self, response):  # type: ignore[no-untyped-def]
+        try:
+            return original(self, response)
+        except PulseLoginProtocolError:
+            raise
+        except PulseAuthenticationError as ex:
+            text = response[1] if len(response) > 1 else None
+            if isinstance(text, str) and BAD_CREDENTIALS_TEXT in text:
+                raise
+            url = str(response[2]) if len(response) > 2 else None
+            logger.warning(
+                "%s: Pulse login answer is not a password rejection (%s); "
+                "treating it as temporary",
+                ADTPULSE_DOMAIN,
+                url,
+            )
+            raise PulseLoginProtocolError(url) from ex
+
+    check_login_errors._adtpulse_login_classifier = True  # type: ignore[attr-defined]
+    PulseConnection.check_login_errors = check_login_errors  # type: ignore[method-assign]
+
+
 def install_pyadtpulse_workarounds() -> None:
     """Keep pyadtpulse gateway timestamps numeric (never None).
 
@@ -33,6 +102,7 @@ def install_pyadtpulse_workarounds() -> None:
     dataclass default, meaning "refresh on the next keepalive") stops the crash
     at its source. Idempotent; safe across entry reloads.
     """
+    install_login_classification()
     original = ADTPulseGateway.set_gateway_attributes
     if getattr(original, "_adtpulse_none_guard", False):
         return
